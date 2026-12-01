@@ -10,8 +10,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Accept Android licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
@@ -237,7 +236,7 @@ jobs:
                         .setContentTitle("Rumble Bridge is on")
                         .setContentText("Turning game audio into controller rumble")
                         .setOngoing(true)
-                        .addAction(android.R.drawable.ic_media_pause, "Stop", stop)
+                        .addAction(Notification.Action.Builder(null, "Stop", stop).build())
                         .build()
                     startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                 }
@@ -289,8 +288,8 @@ jobs:
 
                 private fun stopAll() {
                     running = false
-                    try { worker?.join(300) } catch (_: Exception) {}
-                    try { record?.stop() } catch (_: Exception) {}
+                    try { worker?.join(300) } catch (e: Exception) {}
+                    try { record?.stop() } catch (e: Exception) {}
                     record?.release(); record = null
                     haptics?.stop(); haptics = null
                     projection?.stop(); projection = null
@@ -399,5 +398,3 @@ jobs:
         with:
           name: RumbleBridge-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-
-                
