@@ -47,8 +47,8 @@ jobs:
                     applicationId = "com.rumblebridge"
                     minSdk = 29
                     targetSdk = 34
-                    versionCode = 2
-                    versionName = "1.1"
+                    versionCode = 4
+                    versionName = "1.3"
                 }
                 compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
                 kotlinOptions { jvmTarget = "17" }
@@ -155,12 +155,19 @@ jobs:
                 val slowRate: Float,      // how fast the background-level tracker adapts
                 val heavyDecay: Float,    // rumble tail (0 = none)
                 val lightDecay: Float,
-                val relative: Boolean     // true = only react to bass ABOVE the recent background (ignores music beds)
+                val relative: Boolean,    // true = only react to bass ABOVE the recent background (ignores music beds)
+                val events: Boolean,      // true = detect single hits and classify them (pass / shot / tackle)
+                val ticks: Boolean        // true = menu mode: a light tap for each click / UI sound
             ) {
-                GENERIC("Generic", 5f, 9f, 6f, 0.004f, 0.08f, 0f, 0f, false),
+                GENERIC("Generic", 5f, 9f, 6f, 0.004f, 0.08f, 0f, 0f, false, false, false),
                 // Red Dead Redemption: hoofbeats = repeated low thumps, gunshots = crack + thump,
                 // dynamite/explosions = huge low hit with a long tail, score/wind = steady bed to ignore.
-                RDR("Red Dead Redemption", 7f, 12f, 9f, 0.006f, 0.01f, 0.85f, 0.5f, true);
+                RDR("Red Dead Redemption", 7f, 12f, 9f, 0.006f, 0.01f, 0.85f, 0.5f, true, false, false),
+                // eFootball: crowd and commentary are a steady bed; every ball strike or challenge is a
+                // short low thump. Soft thump = pass, hard thump with a crack = shot, hard low thud = tackle.
+                EFOOTBALL("eFootball (pass / shot / tackle)", 0f, 0f, 0f, 0.004f, 0.02f, 0f, 0f, true, true, false),
+                // eFootball lobby / menus: no ball, so ignore thumps and give a light tap on each click or UI sound.
+                EFOOTBALL_LOBBY("eFootball lobby / menus", 0f, 0f, 0f, 0.002f, 0.02f, 0f, 0f, true, false, true);
 
                 companion object {
                     fun fromId(i: Int): Profile = values().getOrElse(i) { GENERIC }
@@ -180,6 +187,14 @@ jobs:
                 private var fastHigh = 0f
                 private var prevHeavy = 0f
                 private var prevLight = 0f
+
+                // event mode state
+                private var peakRef = 0.02f
+                private var cooldown = 0
+                private var curHeavy = 0f
+                private var curLight = 0f
+                private var decH = 0.8f
+                private var decL = 0.5f
 
                 @Volatile var profile: Profile = Profile.GENERIC
 
@@ -204,6 +219,8 @@ jobs:
                     fastLow += 0.08f * (low - fastLow)
                     fastHigh += 0.08f * (high - fastHigh)
                     slowLow += p.slowRate * (low - slowLow)
+                    if (p.events) return eventMode(lowJump, highJump, sensitivity)
+                    if (p.ticks) return tickMode(lowJump, highJump, sensitivity)
                     val sustained = if (p.relative) max(0f, low - slowLow * 1.1f - p.gate) else max(0f, low - p.gate)
                     var heavy = ((sustained * p.sustainGain) + (lowJump * p.jumpGain)) * sensitivity
                     var light = ((highJump * p.shotGain) + (lowJump * 3f)) * sensitivity
@@ -214,6 +231,59 @@ jobs:
                     prevHeavy = heavy
                     prevLight = light
                     return heavy to light
+                }
+
+                private fun fire(h: Float, l: Float, dh: Float, dl: Float) {
+                    curHeavy = max(curHeavy, h)
+                    curLight = max(curLight, l)
+                    decH = dh
+                    decL = dl
+                }
+
+                /** Menus and lobby: short UI clicks get a light tap; steady music and crowd are ignored. */
+                private fun tickMode(lowJump: Float, highJump: Float, sensitivity: Float): Pair<Float, Float> {
+                    val s = highJump + lowJump
+                    peakRef = max(0.02f, max(s, peakRef * 0.9995f))
+                    if (cooldown > 0) {
+                        cooldown--
+                    } else if (s > 0.002f && s / peakRef >= 0.35f) {
+                        fire(0.1f, 0.6f, 0.2f, 0.25f)
+                        cooldown = 6
+                    }
+                    val h = (curHeavy * sensitivity).coerceIn(0f, 1f)
+                    val l = (curLight * sensitivity).coerceIn(0f, 1f)
+                    curHeavy *= decH
+                    curLight *= decL
+                    return h to l
+                }
+
+                /** One hit at a time: strength is judged against the loudest recent hit, so it works at any volume. */
+                private fun eventMode(lowJump: Float, highJump: Float, sensitivity: Float): Pair<Float, Float> {
+                    val s = lowJump + highJump * 0.4f
+                    peakRef = max(0.02f, max(s, peakRef * 0.9995f))
+                    if (cooldown > 0) {
+                        cooldown--
+                    } else if (lowJump > 0.003f) {
+                        val r = s / peakRef
+                        val lowShare = lowJump / (lowJump + highJump + 0.000001f)
+                        if (r >= 0.18f) {
+                            if (r < 0.45f) {
+                                fire(0.15f, 0.45f, 0.3f, 0.3f)      // pass: quick light tap
+                                cooldown = 2
+                            } else if (lowShare > 0.6f) {
+                                fire(1f, 0.35f, 0.82f, 0.6f)        // tackle: heavy thud
+                                cooldown = 4
+                            } else {
+                                fire(0.9f, 1f, 0.8f, 0.7f)          // shot: both motors, sharp, short tail
+                                cooldown = 5
+                            }
+                        }
+                    }
+                    val h = (curHeavy * sensitivity).coerceIn(0f, 1f)
+                    val l = (curLight * sensitivity).coerceIn(0f, 1f)
+                    curHeavy *= decH
+                    curLight *= decL
+                    return h to l
                 }
             }
             RB_EOF
@@ -315,7 +385,7 @@ jobs:
                         val n = rec.read(buf, 0, buf.size)
                         if (n <= 0) continue
                         val s = prefs.getFloat("sens", 1f)
-                        engine.profile = Profile.fromId(prefs.getInt("profile", 1))
+                        engine.profile = Profile.fromId(prefs.getInt("profile", 2))
                         val (heavy, light) = engine.process(buf, n, s)
                         haptics?.pulse(if (heavy < 0.04f) 0f else heavy, if (light < 0.04f) 0f else light)
                     }
@@ -377,9 +447,9 @@ jobs:
                     status = tv("", 15f, true)
                     root.addView(status)
                     val profileBtn = Button(this)
-                    fun refreshProfile() { profileBtn.text = "Profile: " + Profile.fromId(prefs.getInt("profile", 1)).label }
+                    fun refreshProfile() { profileBtn.text = "Profile: " + Profile.fromId(prefs.getInt("profile", 2)).label }
                     profileBtn.setOnClickListener {
-                        val next = (prefs.getInt("profile", 1) + 1) % Profile.values().size
+                        val next = (prefs.getInt("profile", 2) + 1) % Profile.values().size
                         prefs.edit().putInt("profile", next).apply()
                         refreshProfile()
                     }
@@ -400,6 +470,13 @@ jobs:
                     fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
                     root.addView(btn("Test controller rumble") {
                         Thread { haptics.pulse(1f, 0f, 400); Thread.sleep(500); haptics.pulse(0f, 1f, 400) }.start()
+                    })
+                    root.addView(btn("Test pass, shot, tackle") {
+                        Thread {
+                            haptics.pulse(0.15f, 0.45f, 50); Thread.sleep(700)
+                            haptics.pulse(0.9f, 1f, 150); Thread.sleep(700)
+                            haptics.pulse(1f, 0.35f, 200)
+                        }.start()
                     })
                     root.addView(btn("Test gallop + gunshot") {
                         Thread {
