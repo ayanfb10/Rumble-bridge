@@ -220,7 +220,7 @@ jobs:
                     val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
                     val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
                         intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-                    else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
+                    else @Suppress("DEPRECATION") intent?.getParcelableExtra<Intent>(EXTRA_DATA)
                     if (data == null || !begin(code, data)) { stopAll(); stopSelf() }
                     return START_NOT_STICKY
                 }
@@ -392,7 +392,9 @@ jobs:
             }
             RB_EOF
       - name: Build
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log || { echo "=== COMPILE ERRORS ==="; grep -E '^e: ' build.log; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: RumbleBridge-APK
