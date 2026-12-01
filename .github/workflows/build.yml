@@ -47,8 +47,8 @@ jobs:
                     applicationId = "com.rumblebridge"
                     minSdk = 29
                     targetSdk = 34
-                    versionCode = 4
-                    versionName = "1.3"
+                    versionCode = 5
+                    versionName = "1.4"
                 }
                 compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
                 kotlinOptions { jvmTarget = "17" }
@@ -73,6 +73,15 @@ jobs:
                     </activity>
                     <service android:name=".RumbleService" android:exported="false"
                         android:foregroundServiceType="mediaProjection" />
+                    <service android:name=".ButtonHapticsService" android:exported="true"
+                        android:label="Rumble Bridge buttons"
+                        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                        <intent-filter>
+                            <action android:name="android.accessibilityservice.AccessibilityService" />
+                        </intent-filter>
+                        <meta-data android:name="android.accessibilityservice"
+                            android:resource="@xml/accessibility_service_config" />
+                    </service>
                 </application>
             </manifest>
             RB_EOF
@@ -167,7 +176,10 @@ jobs:
                 // short low thump. Soft thump = pass, hard thump with a crack = shot, hard low thud = tackle.
                 EFOOTBALL("eFootball (pass / shot / tackle)", 0f, 0f, 0f, 0.004f, 0.02f, 0f, 0f, true, true, false),
                 // eFootball lobby / menus: no ball, so ignore thumps and give a light tap on each click or UI sound.
-                EFOOTBALL_LOBBY("eFootball lobby / menus", 0f, 0f, 0f, 0.002f, 0.02f, 0f, 0f, true, false, true);
+                EFOOTBALL_LOBBY("eFootball lobby / menus", 0f, 0f, 0f, 0.002f, 0.02f, 0f, 0f, true, false, true),
+                // eFootball buttons: no audio guessing. Pass / shot / through / lob buttons on the pad trigger
+                // PlayStation-style pulses directly (needs the Accessibility service). Works online, offline and in menus.
+                EFOOTBALL_BUTTONS("eFootball buttons (PlayStation feel)", 0f, 0f, 0f, 0.004f, 0.02f, 0f, 0f, false, false, false);
 
                 companion object {
                     fun fromId(i: Int): Profile = values().getOrElse(i) { GENERIC }
@@ -385,7 +397,9 @@ jobs:
                         val n = rec.read(buf, 0, buf.size)
                         if (n <= 0) continue
                         val s = prefs.getFloat("sens", 1f)
-                        engine.profile = Profile.fromId(prefs.getInt("profile", 2))
+                        val prof = Profile.fromId(prefs.getInt("profile", 4))
+                        engine.profile = prof
+                        if (prof == Profile.EFOOTBALL_BUTTONS) continue
                         val (heavy, light) = engine.process(buf, n, s)
                         haptics?.pulse(if (heavy < 0.04f) 0f else heavy, if (light < 0.04f) 0f else light)
                     }
@@ -411,6 +425,120 @@ jobs:
                 }
             }
             RB_EOF
+            mkdir -p $(dirname app/src/main/res/values/strings.xml)
+            cat > app/src/main/res/values/strings.xml <<'RB_EOF'
+            <?xml version="1.0" encoding="utf-8"?>
+            <resources>
+                <string name="btn_desc">Detects game controller button presses (pass, shot, through ball, lob) so Rumble Bridge can vibrate the controller. It does not read your screen, text or passwords.</string>
+            </resources>
+            RB_EOF
+            mkdir -p $(dirname app/src/main/res/xml/accessibility_service_config.xml)
+            cat > app/src/main/res/xml/accessibility_service_config.xml <<'RB_EOF'
+            <?xml version="1.0" encoding="utf-8"?>
+            <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+                android:description="@string/btn_desc"
+                android:accessibilityEventTypes="typeWindowStateChanged"
+                android:accessibilityFeedbackType="feedbackGeneric"
+                android:accessibilityFlags="flagRequestFilterKeyEvents"
+                android:canRequestFilterKeyEvents="true"
+                android:notificationTimeout="100" />
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/ButtonFeels.kt)
+            cat > app/src/main/java/com/rumblebridge/ButtonFeels.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import android.view.KeyEvent
+            import java.util.concurrent.Executors
+
+            /** One step = heavy motor 0..1, light motor 0..1, milliseconds. A step of 0,0 is a pause. */
+            typealias Steps = List<Triple<Float, Float, Long>>
+
+            /**
+             * Button feels, tuned for eFootball on a PlayStation-layout pad (Android calls Cross A,
+             * Circle B, Square X, Triangle Y). Short crisp pulses, a hit followed by a fading tail.
+             */
+            object Feels {
+                val PASS: Steps = listOf(Triple(0.35f, 0.8f, 45L))
+                val SHOT: Steps = listOf(Triple(1f, 1f, 80L), Triple(0.6f, 0.3f, 70L), Triple(0.25f, 0.1f, 60L))
+                val THROUGH: Steps = listOf(Triple(0.5f, 0.9f, 45L), Triple(0f, 0f, 30L), Triple(0.4f, 0.7f, 45L))
+                val LOB: Steps = listOf(Triple(0.8f, 0.3f, 70L), Triple(0.3f, 0.1f, 60L))
+                val TICK: Steps = listOf(Triple(0.2f, 0.5f, 40L))
+                val TRIGGER: Steps = listOf(Triple(0.4f, 0.6f, 45L))
+
+                fun forKey(code: Int): Steps? = when (code) {
+                    KeyEvent.KEYCODE_BUTTON_A -> PASS
+                    KeyEvent.KEYCODE_BUTTON_B -> SHOT
+                    KeyEvent.KEYCODE_BUTTON_Y -> THROUGH
+                    KeyEvent.KEYCODE_BUTTON_X -> LOB
+                    KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1 -> TICK
+                    KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_R2 -> TRIGGER
+                    else -> null
+                }
+            }
+
+            /** Plays a feel on a background thread. A new press cuts off the previous feel. */
+            class FeelPlayer(private val haptics: Haptics) {
+                private val exec = Executors.newSingleThreadExecutor()
+                @Volatile private var gen = 0
+
+                fun play(steps: Steps) {
+                    gen += 1
+                    val mine = gen
+                    exec.execute {
+                        for ((heavy, light, ms) in steps) {
+                            if (gen != mine) return@execute
+                            haptics.pulse(heavy, light, ms)
+                            try { Thread.sleep(ms) } catch (e: InterruptedException) { return@execute }
+                        }
+                    }
+                }
+
+                fun shutdown() { exec.shutdownNow() }
+            }
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/ButtonHapticsService.kt)
+            cat > app/src/main/java/com/rumblebridge/ButtonHapticsService.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import android.accessibilityservice.AccessibilityService
+            import android.view.KeyEvent
+            import android.view.accessibility.AccessibilityEvent
+
+            /**
+             * Listens for game controller button presses system-wide (works in any game, online or offline,
+             * lobby or match) and plays a haptic feel on the controller. It never blocks the button, the game
+             * still receives it. Only active when the "eFootball buttons" profile is selected.
+             */
+            class ButtonHapticsService : AccessibilityService() {
+                private var player: FeelPlayer? = null
+
+                override fun onServiceConnected() {
+                    super.onServiceConnected()
+                    player = FeelPlayer(Haptics(this))
+                }
+
+                override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+                override fun onInterrupt() {}
+
+                override fun onKeyEvent(event: KeyEvent): Boolean {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && KeyEvent.isGamepadButton(event.keyCode)) {
+                        val prefs = getSharedPreferences("rb", MODE_PRIVATE)
+                        if (Profile.fromId(prefs.getInt("profile", 4)) == Profile.EFOOTBALL_BUTTONS) {
+                            val feel = Feels.forKey(event.keyCode)
+                            if (feel != null) player?.play(feel)
+                        }
+                    }
+                    return false
+                }
+
+                override fun onDestroy() {
+                    player?.shutdown()
+                    player = null
+                    super.onDestroy()
+                }
+            }
+            RB_EOF
             mkdir -p $(dirname app/src/main/java/com/rumblebridge/MainActivity.kt)
             cat > app/src/main/java/com/rumblebridge/MainActivity.kt <<'RB_EOF'
             package com.rumblebridge
@@ -422,6 +550,7 @@ jobs:
             import android.media.projection.MediaProjectionManager
             import android.os.Build
             import android.os.Bundle
+            import android.provider.Settings
             import android.view.Gravity
             import android.widget.Button
             import android.widget.LinearLayout
@@ -431,10 +560,12 @@ jobs:
             class MainActivity : Activity() {
                 private lateinit var status: TextView
                 private lateinit var haptics: Haptics
+                private lateinit var player: FeelPlayer
 
                 override fun onCreate(b: Bundle?) {
                     super.onCreate(b)
                     haptics = Haptics(this)
+                    player = FeelPlayer(haptics)
                     val prefs = getSharedPreferences("rb", MODE_PRIVATE)
                     val pad = (20 * resources.displayMetrics.density).toInt()
                     val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 2, pad, pad) }
@@ -447,9 +578,9 @@ jobs:
                     status = tv("", 15f, true)
                     root.addView(status)
                     val profileBtn = Button(this)
-                    fun refreshProfile() { profileBtn.text = "Profile: " + Profile.fromId(prefs.getInt("profile", 2)).label }
+                    fun refreshProfile() { profileBtn.text = "Profile: " + Profile.fromId(prefs.getInt("profile", 4)).label }
                     profileBtn.setOnClickListener {
-                        val next = (prefs.getInt("profile", 2) + 1) % Profile.values().size
+                        val next = (prefs.getInt("profile", 4) + 1) % Profile.values().size
                         prefs.edit().putInt("profile", next).apply()
                         refreshProfile()
                     }
@@ -478,6 +609,17 @@ jobs:
                             haptics.pulse(1f, 0.35f, 200)
                         }.start()
                     })
+                    root.addView(btn("Enable button haptics (Accessibility)") {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    })
+                    root.addView(btn("Test button feels: pass, shot, through, lob") {
+                        Thread {
+                            player.play(Feels.PASS); Thread.sleep(600)
+                            player.play(Feels.SHOT); Thread.sleep(700)
+                            player.play(Feels.THROUGH); Thread.sleep(600)
+                            player.play(Feels.LOB)
+                        }.start()
+                    })
                     root.addView(btn("Test gallop + gunshot") {
                         Thread {
                             for (i in 0 until 6) { haptics.pulse(0.7f, 0f, 70); Thread.sleep(170) }
@@ -486,14 +628,24 @@ jobs:
                     })
                     root.addView(btn("Start") { start() })
                     root.addView(btn("Stop") { startService(Intent(this, RumbleService::class.java).setAction(RumbleService.ACTION_STOP)) })
-                    root.addView(tv("1. Connect your controller.\n2. Tap Test and check it rumbles.\n3. Tap Start and allow audio capture.\n4. Open the game and play. Leave this app running in the background.", 13f).apply { setPadding(0, pad, 0, 0); gravity = Gravity.START })
+                    root.addView(tv("1. Connect your controller.\n2. Tap Test and check it rumbles.\n3. eFootball buttons profile: tap Enable button haptics, turn on Rumble Bridge buttons, then just play (no Start needed). Other profiles: tap Start and allow audio capture.\n4. Open the game and play.", 13f).apply { setPadding(0, pad, 0, 0); gravity = Gravity.START })
                     setContentView(root)
                 }
 
                 override fun onResume() {
                     super.onResume()
                     val c = haptics.controllerName()
-                    status.text = if (c == null) "No controller found" else "Controller: $c"
+                    status.text = (if (c == null) "No controller found" else "Controller: $c") + "\nButton haptics: " + (if (buttonsEnabled()) "ON" else "OFF")
+                }
+
+                private fun buttonsEnabled(): Boolean {
+                    val v = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+                    return v.contains("$packageName/")
+                }
+
+                override fun onDestroy() {
+                    player.shutdown()
+                    super.onDestroy()
                 }
 
                 private fun start() {
