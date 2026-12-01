@@ -1,0 +1,401 @@
+name: Build Rumble Bridge APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+            mkdir -p $(dirname settings.gradle.kts)
+            cat > settings.gradle.kts <<'RB_EOF'
+            pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+            dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+            rootProject.name = "RumbleBridge"
+            include(":app")
+            RB_EOF
+            mkdir -p $(dirname build.gradle.kts)
+            cat > build.gradle.kts <<'RB_EOF'
+            plugins {
+                id("com.android.application") version "8.5.2" apply false
+                id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+            }
+            RB_EOF
+            mkdir -p $(dirname gradle.properties)
+            cat > gradle.properties <<'RB_EOF'
+            org.gradle.jvmargs=-Xmx2g
+            android.useAndroidX=true
+            RB_EOF
+            mkdir -p $(dirname app/build.gradle.kts)
+            cat > app/build.gradle.kts <<'RB_EOF'
+            plugins {
+                id("com.android.application")
+                id("org.jetbrains.kotlin.android")
+            }
+            android {
+                namespace = "com.rumblebridge"
+                compileSdk = 34
+                defaultConfig {
+                    applicationId = "com.rumblebridge"
+                    minSdk = 29
+                    targetSdk = 34
+                    versionCode = 1
+                    versionName = "1.0"
+                }
+                compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+                kotlinOptions { jvmTarget = "17" }
+            }
+            RB_EOF
+            mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+            cat > app/src/main/AndroidManifest.xml <<'RB_EOF'
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                <uses-permission android:name="android.permission.RECORD_AUDIO" />
+                <uses-permission android:name="android.permission.VIBRATE" />
+                <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+                <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+                <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+                <application android:label="Rumble Bridge" android:allowBackup="false"
+                    android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                    <activity android:name=".MainActivity" android:exported="true">
+                        <intent-filter>
+                            <action android:name="android.intent.action.MAIN" />
+                            <category android:name="android.intent.category.LAUNCHER" />
+                        </intent-filter>
+                    </activity>
+                    <service android:name=".RumbleService" android:exported="false"
+                        android:foregroundServiceType="mediaProjection" />
+                </application>
+            </manifest>
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/Haptics.kt)
+            cat > app/src/main/java/com/rumblebridge/Haptics.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import android.content.Context
+            import android.os.Build
+            import android.os.CombinedVibration
+            import android.os.SystemClock
+            import android.os.VibrationEffect
+            import android.view.InputDevice
+            import kotlin.math.max
+
+            /** Finds the connected game controller and drives its motors. */
+            class Haptics(@Suppress("unused") private val ctx: Context) {
+                private var dev: InputDevice? = null
+                private var lastScan = 0L
+
+                private fun scan(force: Boolean = false) {
+                    val now = SystemClock.uptimeMillis()
+                    if (!force && now - lastScan < 2000) return
+                    lastScan = now
+                    dev = InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }.firstOrNull { d ->
+                        val s = d.sources
+                        (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                            (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    }
+                }
+
+                fun controllerName(): String? { scan(true); return dev?.name }
+
+                private fun amp(v: Float) = (v.coerceIn(0f, 1f) * 255).toInt()
+                private fun eff(ms: Long, a: Int) = VibrationEffect.createOneShot(ms, max(1, a))
+
+                /** heavy = big low-frequency motor, light = small high-frequency motor. Both 0..1. */
+                fun pulse(heavy: Float, light: Float, ms: Long = 45) {
+                    scan()
+                    val d = dev ?: return
+                    val h = amp(heavy)
+                    val l = amp(light)
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        val vm = d.vibratorManager
+                        val ids = vm.vibratorIds
+                        if (ids.isEmpty()) return
+                        if (h == 0 && l == 0) { vm.cancel(); return }
+                        if (ids.size >= 2) {
+                            val c = CombinedVibration.startParallel()
+                            c.addVibrator(ids[0], eff(ms, h))
+                            c.addVibrator(ids[1], eff(ms, l))
+                            vm.vibrate(c.combine())
+                        } else {
+                            vm.vibrate(CombinedVibration.createParallel(eff(ms, max(h, l))))
+                        }
+                    } else {
+                        @Suppress("DEPRECATION") val v = d.vibrator
+                        if (h == 0 && l == 0) v.cancel() else v.vibrate(eff(ms, max(h, l)))
+                    }
+                }
+
+                fun stop() = pulse(0f, 0f)
+            }
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/RumbleEngine.kt)
+            cat > app/src/main/java/com/rumblebridge/RumbleEngine.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import kotlin.math.exp
+            import kotlin.math.max
+            import kotlin.math.sqrt
+
+            /**
+             * Turns game audio into rumble.
+             * Low band (<~120 Hz): hooves, engines, explosions -> heavy motor.
+             * Sudden jumps in energy: gunshots, impacts -> both motors, short and sharp.
+             */
+            class RumbleEngine(sampleRate: Int = 44100) {
+                private val alpha = 1f - exp(-2.0 * Math.PI * 120.0 / sampleRate).toFloat()
+                private var lp = 0f
+                private var avgLow = 0f
+                private var avgHigh = 0f
+
+                /** @param n number of shorts read (interleaved stereo). @return heavy, light in 0..1 */
+                fun process(buf: ShortArray, n: Int, sensitivity: Float): Pair<Float, Float> {
+                    val frames = n / 2
+                    if (frames == 0) return 0f to 0f
+                    var lowSum = 0f
+                    var highSum = 0f
+                    for (i in 0 until frames) {
+                        val m = (buf[2 * i] + buf[2 * i + 1]) / 65536f
+                        lp += alpha * (m - lp)
+                        val hi = m - lp
+                        lowSum += lp * lp
+                        highSum += hi * hi
+                    }
+                    val low = sqrt(lowSum / frames)
+                    val high = sqrt(highSum / frames)
+                    val lowJump = max(0f, low - avgLow * 1.5f)
+                    val highJump = max(0f, high - avgHigh * 1.6f)
+                    avgLow += 0.08f * (low - avgLow)
+                    avgHigh += 0.08f * (high - avgHigh)
+                    val gate = 0.004f
+                    val heavy = ((low - gate).coerceAtLeast(0f) * 5f + lowJump * 9f) * sensitivity
+                    val light = (highJump * 6f + lowJump * 3f) * sensitivity
+                    return heavy.coerceIn(0f, 1f) to light.coerceIn(0f, 1f)
+                }
+            }
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/RumbleService.kt)
+            cat > app/src/main/java/com/rumblebridge/RumbleService.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import android.app.Notification
+            import android.app.NotificationChannel
+            import android.app.NotificationManager
+            import android.app.PendingIntent
+            import android.app.Service
+            import android.content.Context
+            import android.content.Intent
+            import android.content.pm.ServiceInfo
+            import android.media.AudioAttributes
+            import android.media.AudioFormat
+            import android.media.AudioPlaybackCaptureConfiguration
+            import android.media.AudioRecord
+            import android.media.projection.MediaProjection
+            import android.media.projection.MediaProjectionManager
+            import android.os.Build
+            import android.os.Handler
+            import android.os.IBinder
+            import android.os.Looper
+
+            class RumbleService : Service() {
+                @Volatile private var running = false
+                private var projection: MediaProjection? = null
+                private var record: AudioRecord? = null
+                private var worker: Thread? = null
+                private var haptics: Haptics? = null
+
+                override fun onBind(intent: Intent?): IBinder? = null
+
+                override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                    if (intent?.action == ACTION_STOP) { stopAll(); stopSelf(); return START_NOT_STICKY }
+                    startForegroundNow()
+                    val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+                    val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+                        intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                    else @Suppress("DEPRECATION") intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+                    if (data == null || !begin(code, data)) { stopAll(); stopSelf() }
+                    return START_NOT_STICKY
+                }
+
+                private fun startForegroundNow() {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.createNotificationChannel(NotificationChannel(CH, "Rumble Bridge", NotificationManager.IMPORTANCE_LOW))
+                    val stop = PendingIntent.getService(this, 0,
+                        Intent(this, RumbleService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
+                    val n = Notification.Builder(this, CH)
+                        .setSmallIcon(android.R.drawable.ic_media_play)
+                        .setContentTitle("Rumble Bridge is on")
+                        .setContentText("Turning game audio into controller rumble")
+                        .setOngoing(true)
+                        .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+                        .build()
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                }
+
+                private fun begin(code: Int, data: Intent): Boolean {
+                    return try {
+                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val p = mpm.getMediaProjection(code, data)
+                        p.registerCallback(object : MediaProjection.Callback() {
+                            override fun onStop() { stopAll(); stopSelf() }
+                        }, Handler(Looper.getMainLooper()))
+                        projection = p
+                        val cfg = AudioPlaybackCaptureConfiguration.Builder(p)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .build()
+                        val fmt = AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(44100)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                            .build()
+                        val rec = AudioRecord.Builder()
+                            .setAudioFormat(fmt)
+                            .setBufferSizeInBytes(16384)
+                            .setAudioPlaybackCaptureConfig(cfg)
+                            .build()
+                        record = rec
+                        haptics = Haptics(this)
+                        running = true
+                        rec.startRecording()
+                        worker = Thread { loop(rec) }.also { it.start() }
+                        true
+                    } catch (e: Exception) { false }
+                }
+
+                private fun loop(rec: AudioRecord) {
+                    val engine = RumbleEngine()
+                    val buf = ShortArray(2048)
+                    val prefs = getSharedPreferences("rb", MODE_PRIVATE)
+                    while (running) {
+                        val n = rec.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        val s = prefs.getFloat("sens", 1f)
+                        val (heavy, light) = engine.process(buf, n, s)
+                        haptics?.pulse(if (heavy < 0.04f) 0f else heavy, if (light < 0.04f) 0f else light)
+                    }
+                }
+
+                private fun stopAll() {
+                    running = false
+                    try { worker?.join(300) } catch (e: Exception) {}
+                    try { record?.stop() } catch (e: Exception) {}
+                    record?.release(); record = null
+                    haptics?.stop(); haptics = null
+                    projection?.stop(); projection = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+
+                override fun onDestroy() { stopAll(); super.onDestroy() }
+
+                companion object {
+                    const val CH = "rb"
+                    const val ACTION_STOP = "com.rumblebridge.STOP"
+                    const val EXTRA_CODE = "code"
+                    const val EXTRA_DATA = "data"
+                }
+            }
+            RB_EOF
+            mkdir -p $(dirname app/src/main/java/com/rumblebridge/MainActivity.kt)
+            cat > app/src/main/java/com/rumblebridge/MainActivity.kt <<'RB_EOF'
+            package com.rumblebridge
+
+            import android.Manifest
+            import android.app.Activity
+            import android.content.Intent
+            import android.content.pm.PackageManager
+            import android.media.projection.MediaProjectionManager
+            import android.os.Build
+            import android.os.Bundle
+            import android.view.Gravity
+            import android.widget.Button
+            import android.widget.LinearLayout
+            import android.widget.SeekBar
+            import android.widget.TextView
+
+            class MainActivity : Activity() {
+                private lateinit var status: TextView
+                private lateinit var haptics: Haptics
+
+                override fun onCreate(b: Bundle?) {
+                    super.onCreate(b)
+                    haptics = Haptics(this)
+                    val prefs = getSharedPreferences("rb", MODE_PRIVATE)
+                    val pad = (20 * resources.displayMetrics.density).toInt()
+                    val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 2, pad, pad) }
+                    fun tv(t: String, sp: Float, bold: Boolean = false) = TextView(this).apply {
+                        text = t; textSize = sp; if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setPadding(0, 0, 0, pad / 2)
+                    }
+                    root.addView(tv("Rumble Bridge", 26f, true))
+                    root.addView(tv("Adds controller rumble to games that have none, by feeling the game's audio: bass becomes a deep rumble, gunshots and impacts become sharp hits.", 14f))
+                    status = tv("", 15f, true)
+                    root.addView(status)
+
+                    root.addView(tv("Strength", 14f))
+                    val seek = SeekBar(this).apply {
+                        max = 200; progress = (prefs.getFloat("sens", 1f) * 100).toInt()
+                        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                            override fun onProgressChanged(s: SeekBar, p: Int, u: Boolean) { prefs.edit().putFloat("sens", p / 100f).apply() }
+                            override fun onStartTrackingTouch(s: SeekBar) {}
+                            override fun onStopTrackingTouch(s: SeekBar) {}
+                        })
+                    }
+                    root.addView(seek)
+
+                    fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+                    root.addView(btn("Test controller rumble") {
+                        Thread { haptics.pulse(1f, 0f, 400); Thread.sleep(500); haptics.pulse(0f, 1f, 400) }.start()
+                    })
+                    root.addView(btn("Start") { start() })
+                    root.addView(btn("Stop") { startService(Intent(this, RumbleService::class.java).setAction(RumbleService.ACTION_STOP)) })
+                    root.addView(tv("1. Connect your controller.\n2. Tap Test and check it rumbles.\n3. Tap Start and allow audio capture.\n4. Open the game and play. Leave this app running in the background.", 13f).apply { setPadding(0, pad, 0, 0); gravity = Gravity.START })
+                    setContentView(root)
+                }
+
+                override fun onResume() {
+                    super.onResume()
+                    val c = haptics.controllerName()
+                    status.text = if (c == null) "No controller found" else "Controller: $c"
+                }
+
+                private fun start() {
+                    val need = mutableListOf<String>()
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.RECORD_AUDIO
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.POST_NOTIFICATIONS
+                    if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), 1); return }
+                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    startActivityForResult(mpm.createScreenCaptureIntent(), 2)
+                }
+
+                override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, r: IntArray) {
+                    if (rc == 1 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+                    super.onActivityResult(rc, res, data)
+                    if (rc == 2 && res == RESULT_OK && data != null) {
+                        startForegroundService(Intent(this, RumbleService::class.java)
+                            .putExtra(RumbleService.EXTRA_CODE, res).putExtra(RumbleService.EXTRA_DATA, data))
+                    }
+                }
+            }
+            RB_EOF
+      - name: Build
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log || { echo "=== COMPILE ERRORS ==="; grep -E '^e: ' build.log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RumbleBridge-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
