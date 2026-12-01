@@ -47,8 +47,8 @@ jobs:
                     applicationId = "com.rumblebridge"
                     minSdk = 29
                     targetSdk = 34
-                    versionCode = 1
-                    versionName = "1.0"
+                    versionCode = 2
+                    versionName = "1.1"
                 }
                 compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
                 kotlinOptions { jvmTarget = "17" }
@@ -145,6 +145,28 @@ jobs:
             import kotlin.math.max
             import kotlin.math.sqrt
 
+            /** Tuning presets. Ids are stored in preferences, so only append new ones at the end. */
+            enum class Profile(
+                val label: String,
+                val sustainGain: Float,   // steady bass -> heavy motor
+                val jumpGain: Float,      // sudden bass hit -> heavy motor
+                val shotGain: Float,      // sudden high-frequency crack -> light motor
+                val gate: Float,          // ignore anything quieter than this
+                val slowRate: Float,      // how fast the background-level tracker adapts
+                val heavyDecay: Float,    // rumble tail (0 = none)
+                val lightDecay: Float,
+                val relative: Boolean     // true = only react to bass ABOVE the recent background (ignores music beds)
+            ) {
+                GENERIC("Generic", 5f, 9f, 6f, 0.004f, 0.08f, 0f, 0f, false),
+                // Red Dead Redemption: hoofbeats = repeated low thumps, gunshots = crack + thump,
+                // dynamite/explosions = huge low hit with a long tail, score/wind = steady bed to ignore.
+                RDR("Red Dead Redemption", 7f, 12f, 9f, 0.006f, 0.01f, 0.85f, 0.5f, true);
+
+                companion object {
+                    fun fromId(i: Int): Profile = values().getOrElse(i) { GENERIC }
+                }
+            }
+
             /**
              * Turns game audio into rumble.
              * Low band (<~120 Hz): hooves, engines, explosions -> heavy motor.
@@ -153,11 +175,17 @@ jobs:
             class RumbleEngine(sampleRate: Int = 44100) {
                 private val alpha = 1f - exp(-2.0 * Math.PI * 120.0 / sampleRate).toFloat()
                 private var lp = 0f
-                private var avgLow = 0f
-                private var avgHigh = 0f
+                private var fastLow = 0f
+                private var slowLow = 0f
+                private var fastHigh = 0f
+                private var prevHeavy = 0f
+                private var prevLight = 0f
+
+                @Volatile var profile: Profile = Profile.GENERIC
 
                 /** @param n number of shorts read (interleaved stereo). @return heavy, light in 0..1 */
                 fun process(buf: ShortArray, n: Int, sensitivity: Float): Pair<Float, Float> {
+                    val p = profile
                     val frames = n / 2
                     if (frames == 0) return 0f to 0f
                     var lowSum = 0f
@@ -171,14 +199,21 @@ jobs:
                     }
                     val low = sqrt(lowSum / frames)
                     val high = sqrt(highSum / frames)
-                    val lowJump = max(0f, low - avgLow * 1.5f)
-                    val highJump = max(0f, high - avgHigh * 1.6f)
-                    avgLow += 0.08f * (low - avgLow)
-                    avgHigh += 0.08f * (high - avgHigh)
-                    val gate = 0.004f
-                    val heavy = ((low - gate).coerceAtLeast(0f) * 5f + lowJump * 9f) * sensitivity
-                    val light = (highJump * 6f + lowJump * 3f) * sensitivity
-                    return heavy.coerceIn(0f, 1f) to light.coerceIn(0f, 1f)
+                    val lowJump = max(0f, low - fastLow * 1.5f)
+                    val highJump = max(0f, high - fastHigh * 1.6f)
+                    fastLow += 0.08f * (low - fastLow)
+                    fastHigh += 0.08f * (high - fastHigh)
+                    slowLow += p.slowRate * (low - slowLow)
+                    val sustained = if (p.relative) max(0f, low - slowLow * 1.1f - p.gate) else max(0f, low - p.gate)
+                    var heavy = ((sustained * p.sustainGain) + (lowJump * p.jumpGain)) * sensitivity
+                    var light = ((highJump * p.shotGain) + (lowJump * 3f)) * sensitivity
+                    heavy = heavy.coerceIn(0f, 1f)
+                    light = light.coerceIn(0f, 1f)
+                    heavy = max(heavy, prevHeavy * p.heavyDecay)
+                    light = max(light, prevLight * p.lightDecay)
+                    prevHeavy = heavy
+                    prevLight = light
+                    return heavy to light
                 }
             }
             RB_EOF
@@ -280,6 +315,7 @@ jobs:
                         val n = rec.read(buf, 0, buf.size)
                         if (n <= 0) continue
                         val s = prefs.getFloat("sens", 1f)
+                        engine.profile = Profile.fromId(prefs.getInt("profile", 1))
                         val (heavy, light) = engine.process(buf, n, s)
                         haptics?.pulse(if (heavy < 0.04f) 0f else heavy, if (light < 0.04f) 0f else light)
                     }
@@ -340,6 +376,15 @@ jobs:
                     root.addView(tv("Adds controller rumble to games that have none, by feeling the game's audio: bass becomes a deep rumble, gunshots and impacts become sharp hits.", 14f))
                     status = tv("", 15f, true)
                     root.addView(status)
+                    val profileBtn = Button(this)
+                    fun refreshProfile() { profileBtn.text = "Profile: " + Profile.fromId(prefs.getInt("profile", 1)).label }
+                    profileBtn.setOnClickListener {
+                        val next = (prefs.getInt("profile", 1) + 1) % Profile.values().size
+                        prefs.edit().putInt("profile", next).apply()
+                        refreshProfile()
+                    }
+                    refreshProfile()
+                    root.addView(profileBtn)
 
                     root.addView(tv("Strength", 14f))
                     val seek = SeekBar(this).apply {
@@ -355,6 +400,12 @@ jobs:
                     fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
                     root.addView(btn("Test controller rumble") {
                         Thread { haptics.pulse(1f, 0f, 400); Thread.sleep(500); haptics.pulse(0f, 1f, 400) }.start()
+                    })
+                    root.addView(btn("Test gallop + gunshot") {
+                        Thread {
+                            for (i in 0 until 6) { haptics.pulse(0.7f, 0f, 70); Thread.sleep(170) }
+                            haptics.pulse(1f, 1f, 90)
+                        }.start()
                     })
                     root.addView(btn("Start") { start() })
                     root.addView(btn("Stop") { startService(Intent(this, RumbleService::class.java).setAction(RumbleService.ACTION_STOP)) })
