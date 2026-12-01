@@ -237,7 +237,7 @@ jobs:
                         .setContentTitle("Rumble Bridge is on")
                         .setContentText("Turning game audio into controller rumble")
                         .setOngoing(true)
-                        .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+                        .addAction(android.R.drawable.ic_media_pause, "Stop", stop)
                         .build()
                     startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                 }
@@ -399,5 +399,5 @@ jobs:
         with:
           name: RumbleBridge-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-        
+
                 
