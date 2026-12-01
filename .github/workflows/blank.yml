@@ -1,4 +1,4 @@
-    name: Build Rumble Bridge APK
+name: Build Rumble Bridge APK
 on:
   workflow_dispatch:
   push:
